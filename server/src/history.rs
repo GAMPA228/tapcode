@@ -1,6 +1,7 @@
 //! 原生 CLI 的對話歷史：列出各 CLI 的紀錄（Claude Code 的逐字稿、Codex 的 rollout…）的摘要，供使用者在
 //! Tap-Code 中找回或恢復。要列哪些檔、檔首怎麼讀照各 CLI 的紀錄外掛（[`Harness::history_files`]、
-//! [`Harness::head`]）。每個檔案只讀檔首與檔尾各 256 KiB，並依（路徑、長度、修改時間）快取在記憶體。
+//! [`Harness::head`]）。檔尾最多讀取 256 KiB，並依（路徑、長度、修改時間）快取在記憶體。
+//! FarDock 修改：Codex 檔首採獨立的串流讀取上限，大型紀錄先快速篩選再解析。
 
 use crate::{
     harness::{Harness, Head},
@@ -373,7 +374,5 @@ fn read_tail(path: &Path, len: u64, titles: bool) -> Tail {
 }
 
 pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    memchr::memmem::find(haystack, needle).is_some()
 }

@@ -1,12 +1,13 @@
 //! Codex 的對話歷史：rollout 檔首的工作目錄、建立時間、是不是你自己開的執行緒，以及你的第一句話；以及最近
 //! 用過的工作目錄（新增專案時建議的資料夾）。
+//! FarDock 修改：支援首句出現在大型專案指示與環境紀錄之後的 rollout。
 
 use super::rollout;
 use crate::{
     harness::Head,
-    history::{contains, first_prompt, HEAD},
+    history::{contains, first_prompt},
     native::modified_ms,
-    transcript::{for_each_line, parse_timestamp},
+    transcript::{for_each_line, parse_timestamp, LINE_LIMIT},
 };
 use serde_json::Value;
 use std::{
@@ -14,6 +15,9 @@ use std::{
     io::{BufReader, Read},
     path::{Path, PathBuf},
 };
+
+// 一般只讀到首句；整段檔首最多讀取逐字稿一行的預算（8 MiB），不按檔案大小配置記憶體。
+const HEAD_LIMIT: u64 = LINE_LIMIT as u64;
 
 /// Codex 檔首：session_meta 的工作目錄、建立時間與執行緒來源，以及第一個使用者提示詞
 /// （由 Codex 解析器判斷，不含 CLI 注入的上下文）。子代理讀到 session_meta 就停止。
@@ -24,16 +28,14 @@ pub fn head(path: &Path, len: u64) -> Head {
     };
     let mut parser = rollout::Parser::new(None);
     let mut events = Vec::new();
-    let _ = for_each_line(BufReader::new(file.take(HEAD)), HEAD as usize, |line| {
+    let mut reader = BufReader::new(file.take(len.min(HEAD_LIMIT)));
+    let scan = for_each_line(&mut reader, LINE_LIMIT, |line| {
         // 檔首多是大型的指示與環境紀錄，只解析可能相關的行。
-        let relevant = [
-            &b"\"session_meta\""[..],
-            b"\"turn_context\"",
-            b"\"user_message\"",
-            b"\"UserMessage\"",
-        ]
-        .iter()
-        .any(|needle| contains(line, needle));
+        let relevant = contains(line, b"\"session_meta\"")
+            || contains(line, b"\"user_message\"")
+            || contains(line, b"\"UserMessage\"")
+            || ((head.cwd.is_none() || head.created_at.is_none())
+                && contains(line, b"\"turn_context\""));
         if !relevant {
             return true;
         }
@@ -70,7 +72,9 @@ pub fn head(path: &Path, len: u64) -> Head {
         head.prompt = first_prompt(&events);
         head.prompt.is_none()
     });
-    head.settled = head.hidden || head.prompt.is_some() || len >= HEAD;
+    // 尚未寫完的首句、短讀或讀取失敗都要允許下次重新整理。
+    let exhausted = scan.is_ok() && len >= HEAD_LIMIT && reader.get_ref().limit() == 0;
+    head.settled = head.hidden || head.prompt.is_some() || exhausted;
     head
 }
 

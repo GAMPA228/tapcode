@@ -319,3 +319,104 @@ fn agent_listing_tags_and_merges_both_clis() {
         .unwrap()
         .is_none());
 }
+
+// FarDock：長前置內容不得遮住新、舊格式的首句，也不能把其他專案或子代理列出。
+#[test]
+fn long_codex_preambles_preserve_scope_filtering_and_append_visibility() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("data")).unwrap();
+    let app = directory.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    let project = store.add_project("app", app.to_str().unwrap()).unwrap();
+    let native = Native::new(
+        directory.path().join("claude"),
+        directory.path().join("codex"),
+    );
+    let home = &native.codex_dir;
+    let at = "2026-10-15T02:00:00.000Z";
+    let write = |id: &str, source: Value, cwd: &str, offset: usize, message: Value| {
+        let mut content = lines(&[
+            meta(id, at, cwd, source),
+            event(
+                at,
+                json!({"type":"user_message","message":"# AGENTS.md instructions for /app\n\nrules"}),
+            ),
+        ]);
+        let context =
+            |size| lines(&[json!({"type":"response_item","payload":{"text":"x".repeat(size)}})]);
+        content.push_str(&context(offset - content.len() - context(0).len()));
+        assert_eq!(content.len(), offset);
+        content.push_str(&lines(&[event(at, message)]));
+        rollout(home, "2026/10/15", id, &content)
+    };
+    let user = json!({"type":"user_message","message":"旧版请求"});
+    let new = json!({"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"新版请求"}]}});
+    write(CURRENT, json!("cli"), &project.path, 636_795, new.clone());
+    write(LEGACY, json!("cli"), &project.path, 1_133_604, user.clone());
+    write(ELSEWHERE, json!("cli"), "/elsewhere", 669_120, user.clone());
+    write(
+        SUBAGENT,
+        json!({"subagent":{"thread_spawn":{"depth":1}}}),
+        &project.path,
+        636_795,
+        new.clone(),
+    );
+    let pending = write(
+        CONTEXT_ONLY,
+        json!("cli"),
+        &project.path,
+        262_140,
+        json!({"type":"user_message","message":"<environment_context>\n</environment_context>"}),
+    );
+    let list = || {
+        history::list(&native, &store, "codex", Some(&project.id))
+            .unwrap()
+            .unwrap()
+            .items
+    };
+    let items = list();
+    assert_eq!(items.len(), 2);
+    for (id, prompt) in [(CURRENT, "新版请求"), (LEGACY, "旧版请求")] {
+        assert!(items
+            .iter()
+            .any(|row| row.agent_session_id == id && row.prompt.as_deref() == Some(prompt)));
+    }
+    // 首句尚未寫完時重新整理，不能把空結果永久快取。
+    let mut file = fs::OpenOptions::new().append(true).open(pending).unwrap();
+    let message = lines(&[event(at, new)]);
+    file.write_all(message.trim_end().as_bytes()).unwrap();
+    assert_eq!(list().len(), 2);
+    file.write_all(b"\n").unwrap();
+    assert_eq!(list().len(), 3);
+}
+
+#[test]
+fn codex_head_requires_a_complete_event_within_the_scan_budget() {
+    use std::io::{Seek, SeekFrom};
+    use tap_code_server::harness::codex::history::head;
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let at = "2026-10-15T02:00:00.000Z";
+    let meta = lines(&[meta(CURRENT, at, "/app", json!("cli"))]);
+    let prompt = lines(&[event(at, json!({"type":"user_message","message":"hello"}))]);
+    let limit = 8 * 1024 * 1024;
+    file.write_all(meta.as_bytes()).unwrap();
+    let padding = limit - meta.len() - prompt.len();
+    file.write_all(&vec![b' '; padding - 1]).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.write_all(prompt.as_bytes()).unwrap();
+
+    // 檔案增長時只讀取這次列舉的範圍，少了換行仍須等待下次更新。
+    let partial = head(file.path(), limit as u64 - 1);
+    assert!(partial.prompt.is_none() && !partial.settled);
+    let complete = head(file.path(), limit as u64);
+    assert_eq!(complete.prompt.as_deref(), Some("hello"));
+    assert!(complete.settled);
+
+    // 往後移一個位元組，換行恰好越界，不得讀取超出預算的紀錄。
+    file.seek(SeekFrom::End(-(prompt.len() as i64))).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.write_all(prompt.as_bytes()).unwrap();
+    let beyond = head(file.path(), limit as u64 + 1);
+    assert!(beyond.prompt.is_none() && beyond.settled);
+}
