@@ -366,3 +366,33 @@ fn history_tolerates_malformed_session_field_types_in_database() {
     assert_eq!(second_item.team_name.as_deref(), Some("客户端组"));
     assert_eq!(second_item.member_name.as_deref(), Some("前端主力"));
 }
+
+// FarDock: Claude history after a mobile session and an auto-generated title.
+#[test]
+fn handoff_claude_long_preamble_custom_title_and_sidechain() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("data")).unwrap();
+    let project = store
+        .add_project("app", temp.path().to_str().unwrap())
+        .unwrap();
+    let native = Native::new(temp.path().join("claude"), temp.path().join("codex"));
+    let dir = native.projects_dir().join(encode_cwd(&project.path));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{FIRST}.jsonl"));
+    let content = lines(&[
+        json!({"type":"file-history-snapshot","snapshot":"x".repeat(310_000)}),
+        json!({"type":"user","isSidechain":true,"cwd":"/other","message":{"content":"not the parent"}}),
+        json!({"type":"user","sessionId":FIRST,"cwd":project.path,"timestamp":"2026-01-04T01:02:03Z","message":{"content":"接着完成桌面任务"}}),
+        json!({"type":"custom-title","customTitle":"工作区修正"}),
+        json!({"type":"ai-title","aiTitle":"自动标题"}),
+    ]);
+    fs::write(&path, content).unwrap();
+    let rows = history::list_agents(&native, &store, Some(&project.id), Some("claude"))
+        .unwrap()
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item.prompt.as_deref(), Some("接着完成桌面任务"));
+    assert_eq!(rows[0].item.title.as_deref(), Some("工作区修正"));
+    assert_eq!(rows[0].item.cwd, project.path);
+}

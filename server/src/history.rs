@@ -1,7 +1,7 @@
 //! 原生 CLI 的對話歷史：列出各 CLI 的紀錄（Claude Code 的逐字稿、Codex 的 rollout…）的摘要，供使用者在
 //! Tap-Code 中找回或恢復。要列哪些檔、檔首怎麼讀照各 CLI 的紀錄外掛（[`Harness::history_files`]、
 //! [`Harness::head`]）。檔尾最多讀取 256 KiB，並依（路徑、長度、修改時間）快取在記憶體。
-//! FarDock 修改：Codex 檔首採獨立的串流讀取上限，大型紀錄先快速篩選再解析。
+//! FarDock 修改：依原生紀錄的時間去重、排序後才限制筆數，避免還原舊副本時擠掉最近的對話。
 
 use crate::{
     harness::{Harness, Head},
@@ -13,16 +13,16 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 
-pub(crate) const HEAD: u64 = 256 * 1024;
 const TAIL: u64 = 256 * 1024;
-const PROMPT: usize = 200;
+pub(crate) const PROMPT: usize = 200;
 const TITLE: usize = 200;
 const PROJECT_LIMIT: usize = 200;
 const ALL_LIMIT: usize = 300;
@@ -78,10 +78,9 @@ struct Tail {
     updated_at: Option<u64>,
 }
 
-#[derive(Clone)]
 struct Entry {
     len: u64,
-    modified: u64,
+    modified: SystemTime,
     head: Head,
     tail: Tail,
 }
@@ -90,27 +89,32 @@ struct Entry {
 pub struct Cache(Mutex<HashMap<PathBuf, Entry>>);
 
 impl Cache {
-    fn summary(&self, path: &Path, len: u64, modified: u64, harness: &dyn Harness) -> (Head, Tail) {
-        let previous = self.0.lock().unwrap().get(path).cloned();
-        if let Some(entry) = previous
-            .as_ref()
-            .filter(|entry| entry.head.settled && entry.len == len && entry.modified == modified)
-        {
+    fn summary(
+        &self,
+        path: &Path,
+        len: u64,
+        modified: Option<SystemTime>,
+        harness: &dyn Harness,
+    ) -> (Head, Tail) {
+        if let Some(entry) = self.0.lock().unwrap().get(path).filter(|entry| {
+            entry.head.settled && entry.len == len && Some(entry.modified) == modified
+        }) {
             return (entry.head.clone(), entry.tail.clone());
         }
-        let head = match previous {
-            Some(entry) if entry.head.settled && len >= entry.len => entry.head,
-            _ => harness.head(path, len),
-        };
+        // 同名且更長不代表只是追加：同步還原的副本可能連 cwd、身分都換了。
+        let head = harness.head(path, len);
         // 不會列出的紀錄（子代理、沒有提示詞）不必讀檔尾。
         let tail = if head.hidden || head.cwd.is_none() || head.prompt.is_none() {
             Tail::default()
         } else {
             read_tail(path, len, harness.titled())
         };
+        let Some(modified) = modified else {
+            return (head, tail);
+        };
         let mut entries = self.0.lock().unwrap();
-        if entries.len() >= 4096 {
-            entries.clear();
+        if entries.len() >= 4096 && !entries.contains_key(path) {
+            return (head, tail);
         }
         entries.insert(
             path.to_path_buf(),
@@ -155,7 +159,13 @@ pub fn list_agents(
                 .map(|item| AgentItem { agent, item }),
         );
     }
-    items.sort_by(|a, b| b.item.updated_at.cmp(&a.item.updated_at));
+    items.sort_by(|a, b| {
+        b.item
+            .updated_at
+            .cmp(&a.item.updated_at)
+            .then_with(|| a.agent.cmp(b.agent))
+            .then_with(|| a.item.agent_session_id.cmp(&b.item.agent_session_id))
+    });
     Ok(Some(AgentHistory { items, truncated }))
 }
 
@@ -188,51 +198,72 @@ fn list_of(
         },
         None => (None, ALL_LIMIT),
     };
-    let mut files = harness
-        .history_files(scope)
-        .into_iter()
-        .filter_map(|(path, id)| {
-            let metadata = fs::metadata(&path)
-                .ok()
-                .filter(|metadata| metadata.is_file())?;
-            let modified = modified_ms(&metadata).unwrap_or(0);
-            Some((path, id, metadata.len(), modified))
-        })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| b.3.cmp(&a.3));
     let bound = bindings(store, harness.id())?;
     let mut items = Vec::new();
-    let mut truncated = false;
-    for (index, (path, id, len, modified)) in files.iter().enumerate() {
-        let (head, tail) = native.history.summary(path, *len, *modified, harness);
+    for (path, id) in harness.history_files(scope) {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let len = metadata.len();
+        let (head, tail) = native
+            .history
+            .summary(&path, len, metadata.modified().ok(), harness);
         let (false, Some(cwd), Some(prompt)) = (head.hidden, head.cwd, head.prompt) else {
             continue;
         };
+        // Codex has one global file tree. Avoid searching every registered
+        // project for each unrelated thread, then enforce exact-owner priority.
         if scope.is_some_and(|scope| !crate::worktree::within(scope, &cwd)) {
             continue;
         }
-        let binding = bound.get(id);
+        let owner = crate::worktree::owner(&projects, &cwd).map(|project| project.id.as_str());
+        if project_id.is_some() && owner != project_id {
+            continue;
+        }
+        let binding = bound.get(&id);
         items.push(Item {
-            project_id: crate::worktree::owner(&projects, &cwd).map(|project| project.id.clone()),
+            project_id: owner.map(String::from),
             tap_session_id: binding.map(|b| b.tap_session_id.clone()),
             team_id: binding.and_then(|b| b.team_id.clone()),
             team_name: binding.and_then(|b| b.team_name.clone()),
             member_name: binding.and_then(|b| b.member_name.clone()),
-            agent_session_id: id.clone(),
+            agent_session_id: id,
             cwd,
             title: tail.title,
             prompt: Some(prompt),
             created_at: head.created_at,
-            updated_at: tail.updated_at.unwrap_or(*modified),
-            size: *len,
+            updated_at: tail
+                .updated_at
+                .or_else(|| modified_ms(&metadata))
+                .unwrap_or(0),
+            size: len,
         });
-        if items.len() >= limit {
-            truncated = index + 1 < files.len();
+    }
+    items.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.agent_session_id.cmp(&b.agent_session_id))
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| a.cwd.cmp(&b.cwd))
+    });
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(limit);
+    for row in items {
+        if !seen.insert(row.agent_session_id.clone()) {
+            continue;
+        }
+        if unique.len() == limit {
             break;
         }
+        unique.push(row);
     }
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(Some(History { items, truncated }))
+    Ok(Some(History {
+        items: unique,
+        truncated: seen.len() > limit,
+    }))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -344,21 +375,25 @@ fn read_tail(path: &Path, len: u64, titles: bool) -> Tail {
     let Some(end) = body.iter().rposition(|&byte| byte == b'\n') else {
         return tail;
     };
+    let mut custom_title = false;
     for line in body[..end].split(|&byte| byte == b'\n').rev() {
         if titles
-            && tail.title.is_none()
-            && (contains(line, b"\"ai-title\"") || contains(line, b"\"summary\""))
+            && !custom_title
+            && (contains(line, b"\"custom-title\"")
+                || (tail.title.is_none()
+                    && (contains(line, b"\"ai-title\"") || contains(line, b"\"summary\""))))
         {
             if let Ok(value) = serde_json::from_slice::<Value>(line) {
                 let title = match value["type"].as_str() {
+                    Some("custom-title") => value["customTitle"].as_str(),
                     Some("ai-title") => value["aiTitle"].as_str(),
                     Some("summary") => value["summary"].as_str(),
                     _ => None,
                 };
-                tail.title = title
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map(|title| keep_head(title, TITLE));
+                if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+                    custom_title = value["type"] == "custom-title";
+                    tail.title = Some(keep_head(title, TITLE));
+                }
             }
         }
         if tail.updated_at.is_none() && contains(line, b"\"timestamp\"") {
@@ -366,7 +401,7 @@ fn read_tail(path: &Path, len: u64, titles: bool) -> Tail {
                 tail.updated_at = value["timestamp"].as_str().and_then(parse_timestamp);
             }
         }
-        if (!titles || tail.title.is_some()) && tail.updated_at.is_some() {
+        if (!titles || custom_title) && tail.updated_at.is_some() {
             break;
         }
     }

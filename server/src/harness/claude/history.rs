@@ -1,12 +1,13 @@
 //! Claude Code 的對話歷史：專案目錄（與它的 worktree）底下的逐字稿，檔首的工作目錄、時間與你的第一句話；
 //! 以及最近用過的工作目錄（新增專案時建議的資料夾）。
+//! FarDock 修改：長快照與側鏈紀錄不應遮住或改變主會話的專案。
 
 use super::parse::Parser;
 use crate::{
     harness::Head,
-    history::{first_prompt, HEAD},
+    history::{contains, first_prompt},
     native::{encode_cwd, modified_ms, session_uuid},
-    transcript::{for_each_line, parse_timestamp},
+    transcript::{for_each_line, parse_timestamp, LINE_LIMIT},
 };
 use serde_json::Value;
 use std::{
@@ -62,6 +63,9 @@ pub fn files(projects_dir: &Path, project: Option<&str>) -> Vec<(PathBuf, String
     };
     let mut files = Vec::new();
     for directory in directories {
+        if !fs::symlink_metadata(&directory).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
@@ -93,10 +97,23 @@ pub fn head(path: &Path, len: u64) -> Head {
     };
     let mut parser = Parser::new(None);
     let mut events = Vec::new();
-    let _ = for_each_line(BufReader::new(file.take(HEAD)), HEAD as usize, |line| {
+    // Large snapshots can precede the first turn. Match the Codex scan budget,
+    // filtering out unrelated lines without allocating a JSON tree for each.
+    let limit = LINE_LIMIT as u64;
+    let mut reader = BufReader::new(file.take(len.min(limit)));
+    let scan = for_each_line(&mut reader, LINE_LIMIT, |line| {
+        if !contains(line, b"\"user\"")
+            && (head.cwd.is_some() || !contains(line, b"\"cwd\""))
+            && (head.created_at.is_some() || !contains(line, b"\"timestamp\""))
+        {
+            return true;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             return true;
         };
+        if value["isSidechain"] == true {
+            return true;
+        }
         if head.cwd.is_none() {
             head.cwd = value["cwd"]
                 .as_str()
@@ -106,12 +123,15 @@ pub fn head(path: &Path, len: u64) -> Head {
         if head.created_at.is_none() {
             head.created_at = value["timestamp"].as_str().and_then(parse_timestamp);
         }
-        events.clear();
-        parser.value(&value, &mut events);
-        head.prompt = first_prompt(&events);
-        head.prompt.is_none()
+        if head.prompt.is_none() {
+            events.clear();
+            parser.value(&value, &mut events);
+            head.prompt = first_prompt(&events);
+        }
+        head.prompt.is_none() || head.cwd.is_none()
     });
-    head.settled = head.prompt.is_some() || len >= HEAD;
+    head.settled = (head.cwd.is_some() && head.prompt.is_some())
+        || (scan.is_ok() && len >= limit && reader.get_ref().limit() == 0);
     head
 }
 

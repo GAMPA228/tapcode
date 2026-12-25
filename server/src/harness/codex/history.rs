@@ -5,9 +5,9 @@
 use super::rollout;
 use crate::{
     harness::Head,
-    history::{contains, first_prompt},
-    native::modified_ms,
-    transcript::{for_each_line, parse_timestamp, LINE_LIMIT},
+    history::{contains, first_prompt, PROMPT},
+    native::{modified_ms, session_uuid},
+    transcript::{for_each_line, keep_head, parse_timestamp, LINE_LIMIT},
 };
 use serde_json::Value;
 use std::{
@@ -19,6 +19,36 @@ use std::{
 // 一般只讀到首句；整段檔首最多讀取逐字稿一行的預算（8 MiB），不按檔案大小配置記憶體。
 const HEAD_LIMIT: u64 = LINE_LIMIT as u64;
 
+// Old / imported rollouts may have no UI events. Accept only user text, never
+// tool outputs, environment instructions or a compacted context summary.
+fn response_prompt(payload: &Value) -> Option<String> {
+    if payload["role"] != "user" || payload["type"] != "message" {
+        return None;
+    }
+    let content = &payload["content"];
+    let text = content
+        .as_str()
+        .or_else(|| {
+            content.as_array()?.iter().find_map(|part| {
+                if !matches!(part["type"].as_str(), Some("text" | "input_text")) {
+                    return None;
+                }
+                part["text"].as_str().filter(|s| !s.trim().is_empty())
+            })
+        })?
+        .trim();
+    if text.is_empty()
+        || rollout::INJECTED
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+        || text.starts_with("<permissions instructions>")
+        || text.starts_with("Another language model started to solve this problem")
+    {
+        return None;
+    }
+    Some(keep_head(text, PROMPT))
+}
+
 /// Codex 檔首：session_meta 的工作目錄、建立時間與執行緒來源，以及第一個使用者提示詞
 /// （由 Codex 解析器判斷，不含 CLI 注入的上下文）。子代理讀到 session_meta 就停止。
 pub fn head(path: &Path, len: u64) -> Head {
@@ -28,12 +58,20 @@ pub fn head(path: &Path, len: u64) -> Head {
     };
     let mut parser = rollout::Parser::new(None);
     let mut events = Vec::new();
+    let mut fallback = None;
+    let expected = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(rollout::rollout_id);
     let mut reader = BufReader::new(file.take(len.min(HEAD_LIMIT)));
     let scan = for_each_line(&mut reader, LINE_LIMIT, |line| {
         // 檔首多是大型的指示與環境紀錄，只解析可能相關的行。
         let relevant = contains(line, b"\"session_meta\"")
             || contains(line, b"\"user_message\"")
             || contains(line, b"\"UserMessage\"")
+            || (fallback.is_none()
+                && contains(line, b"\"response_item\"")
+                && contains(line, b"\"user\""))
             || ((head.cwd.is_none() || head.created_at.is_none())
                 && contains(line, b"\"turn_context\""));
         if !relevant {
@@ -42,9 +80,21 @@ pub fn head(path: &Path, len: u64) -> Head {
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             return true;
         };
+        if value["type"] == "response_item" {
+            if fallback.is_none() {
+                fallback = response_prompt(&value["payload"]);
+            }
+            return true;
+        }
         if value["type"].as_str() == Some("session_meta") {
             let meta = &value["payload"];
-            if rollout::side_thread(meta) {
+            let native_id = meta["id"].as_str().or_else(|| meta["session_id"].as_str());
+            if rollout::side_thread(meta)
+                || expected
+                    .as_ref()
+                    .zip(native_id)
+                    .is_some_and(|(expected, id)| session_uuid(id).as_ref() != Some(expected))
+            {
                 head.hidden = true;
                 return false;
             }
@@ -67,14 +117,19 @@ pub fn head(path: &Path, len: u64) -> Head {
         if head.created_at.is_none() {
             head.created_at = value["timestamp"].as_str().and_then(parse_timestamp);
         }
-        events.clear();
-        parser.value(&value, &mut events);
-        head.prompt = first_prompt(&events);
-        head.prompt.is_none()
+        if head.prompt.is_none() {
+            events.clear();
+            parser.value(&value, &mut events);
+            head.prompt = first_prompt(&events);
+        }
+        head.prompt.is_none() || head.cwd.is_none()
     });
     // 尚未寫完的首句、短讀或讀取失敗都要允許下次重新整理。
     let exhausted = scan.is_ok() && len >= HEAD_LIMIT && reader.get_ref().limit() == 0;
-    head.settled = head.hidden || head.prompt.is_some() || exhausted;
+    if !head.hidden && head.prompt.is_none() && scan.is_ok() {
+        head.prompt = fallback;
+    }
+    head.settled = head.hidden || (head.cwd.is_some() && head.prompt.is_some()) || exhausted;
     head
 }
 

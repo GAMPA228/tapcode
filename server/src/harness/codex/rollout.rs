@@ -60,7 +60,8 @@ fn reply_phase(raw: Option<&str>) -> Option<ReplyPhase> {
 }
 
 /// CLI 注入、不是使用者輸入的內容（AGENTS.md、環境資訊、技能展開、子代理通知等）。
-const INJECTED: &[&str] = &[
+/// FarDock 的歷史摘要與此處共用同一份過濾規則。
+pub(super) const INJECTED: &[&str] = &[
     "<environment_context>",
     "<user_instructions>",
     "<codex_internal_context>",

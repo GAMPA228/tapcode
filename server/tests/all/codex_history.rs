@@ -420,3 +420,144 @@ fn codex_head_requires_a_complete_event_within_the_scan_budget() {
     let beyond = head(file.path(), limit as u64 + 1);
     assert!(beyond.prompt.is_none() && beyond.settled);
 }
+
+// FarDock: returning from mobile can append to an old file or restore a backup
+// with a newer filesystem mtime. The native transcript, not the copy time, wins.
+#[test]
+fn handoff_deduplicates_and_ranks_native_activity_before_limiting() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("data")).unwrap();
+    let project = store
+        .add_project("app", temp.path().to_str().unwrap())
+        .unwrap();
+    let native = Native::new(temp.path().join("claude"), temp.path().join("codex"));
+    let old = "2026-01-01T00:00:00Z";
+    let recent = "2026-12-01T00:00:00Z";
+    let write = |day: &str, id: &str, prompt: &str, at: &str| {
+        rollout(
+            &native.codex_dir,
+            day,
+            id,
+            &lines(&[
+                meta(id, old, &project.path, json!("cli")),
+                event(at, json!({"type":"user_message","message":prompt})),
+            ]),
+        )
+    };
+    let list = || {
+        history::list(&native, &store, "codex", Some(&project.id))
+            .unwrap()
+            .unwrap()
+    };
+    let path = write("2026/01/02", CURRENT, "桌面", old);
+    assert_eq!(list().items.len(), 1);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(
+            lines(&[event(
+                recent,
+                json!({"type":"agent_message","message":"手机接续"}),
+            )])
+            .as_bytes(),
+        )
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345))
+        .unwrap();
+    write("2026/01/01", CURRENT, "旧副本", old);
+    assert_eq!(list().items.len(), 1);
+    for i in 0..199 {
+        write(
+            "2026/01/03",
+            &format!("00000000-0000-4000-8000-{i:012}"),
+            "earlier",
+            old,
+        );
+    }
+    let exact = list();
+    assert!(!exact.truncated);
+    assert_eq!(exact.items[0].prompt.as_deref(), Some("桌面"));
+    write("2026/01/03", LEGACY, "old", old);
+    let result = list();
+    assert!(result.truncated);
+    assert_eq!(result.items.len(), 200);
+    assert_eq!(result.items[0].agent_session_id, CURRENT);
+    assert_eq!(result.items[0].prompt.as_deref(), Some("桌面"));
+    assert_eq!(result.items, list().items);
+}
+
+#[test]
+fn handoff_revalidates_replaced_logs_and_rejects_inconsistent_native_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("data")).unwrap();
+    let project = store
+        .add_project("app", temp.path().to_str().unwrap())
+        .unwrap();
+    let native = Native::new(temp.path().join("claude"), temp.path().join("codex"));
+    let at = "2026-10-15T02:00:00Z";
+    let write = |id: &str, cwd: &str, msg: &str| {
+        rollout(
+            &native.codex_dir,
+            "2026/10/15",
+            CURRENT,
+            &lines(&[
+                meta(id, at, cwd, json!("cli")),
+                event(at, json!({"type":"user_message","message":msg})),
+            ]),
+        )
+    };
+    let list = || {
+        history::list(&native, &store, "codex", Some(&project.id))
+            .unwrap()
+            .unwrap()
+            .items
+    };
+    write(CURRENT, &project.path, "original");
+    assert_eq!(list().len(), 1);
+    write(
+        CURRENT,
+        &format!("{}/other", project.path),
+        "longer replacement",
+    );
+    assert!(list().is_empty());
+    write(LEGACY, &project.path, "mismatch");
+    assert!(list().is_empty());
+}
+
+#[test]
+fn handoff_codex_response_only_prompt_skips_injected_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("data")).unwrap();
+    let project = store
+        .add_project("app", temp.path().to_str().unwrap())
+        .unwrap();
+    let native = Native::new(temp.path().join("claude"), temp.path().join("codex"));
+    let at = "2026-10-15T02:00:00Z";
+    let raw = |text: &str| json!({"type":"response_item","timestamp":at,"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    for (id, prompt) in [
+        (CURRENT, "来自旧会话"),
+        (LEGACY, "<environment_context>..."),
+    ] {
+        rollout(
+            &native.codex_dir,
+            "2026/10/15",
+            id,
+            &lines(&[
+                meta(id, at, &project.path, json!("cli")),
+                raw("# AGENTS.md instructions for /app"),
+                raw(prompt),
+            ]),
+        );
+    }
+    let rows = history::list_agents(&native, &store, Some(&project.id), Some("codex"))
+        .unwrap()
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item.prompt.as_deref(), Some("来自旧会话"));
+}
