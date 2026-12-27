@@ -746,7 +746,7 @@ async fn a_newer_web_client_is_found_and_fetched_on_its_own() {
         .unwrap();
     assert!(!found.contains_key("ready"), "{found:?}");
     let dir = work.path().join("app/pending/web-pre-0.1.5");
-    assert_eq!(found["ready_web"], dir.to_string_lossy());
+    assert_eq!(Path::new(&found["ready_web"]), dir);
     assert_eq!(
         std::fs::read_to_string(dir.join("app-web/index.html")).unwrap(),
         "<html>pre-0.1.5</html>"
@@ -821,7 +821,7 @@ async fn the_last_previews_move_on_to_dev_releases() {
         .unwrap();
     assert!(!found.contains_key("ready"), "{found:?}");
     let dir = work.path().join("app/pending/web-dev-0.0.21");
-    assert_eq!(found["ready_web"], dir.to_string_lossy());
+    assert_eq!(Path::new(&found["ready_web"]), dir);
     // 兩個都是開發版：不再提示。
     let current =
         json!({ "version": "dev-0.0.19", "serverTree": "s1", "webVersion": "dev-0.0.21" });
@@ -911,7 +911,7 @@ async fn a_missing_web_client_is_installed_by_the_command_line_update() {
     assert_eq!(found["newer"], "no");
     assert!(!found.contains_key("ready"), "{found:?}");
     let dir = work.path().join("app/pending/web-pre-0.1.5");
-    assert_eq!(found["ready_web"], dir.to_string_lossy());
+    assert_eq!(Path::new(&found["ready_web"]), dir);
 
     // 已有獨立的網頁版而且是最新的：不再下載。
     let current = work.path().join("app/web-client/current");
