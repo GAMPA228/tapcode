@@ -1139,18 +1139,19 @@ enabled = true
             codex_dir: Some(&codex_root),
             ..Default::default()
         };
+        // FarDock: use native separators for the full path on Windows too.
         let found = Codex.windows_install_dirs(&dirs);
         assert_eq!(
             found,
             vec![
                 r"C:\Users\Demo\AppData\Local\Programs\OpenAI\Codex\bin".to_string(),
-                releases.join("0.176.2/bin").to_string_lossy().into_owned(),
+                releases.join("0.176.2").join("bin").to_string_lossy().into_owned(),
                 releases.join("0.176.2").to_string_lossy().into_owned(),
-                releases.join("0.175.0/bin").to_string_lossy().into_owned(),
+                releases.join("0.175.0").join("bin").to_string_lossy().into_owned(),
                 releases.join("0.175.0").to_string_lossy().into_owned(),
                 releases.join("0.177.0").to_string_lossy().into_owned(),
                 releases
-                    .join("0.177.0-beta.1/bin")
+                    .join("0.177.0-beta.1").join("bin")
                     .to_string_lossy()
                     .into_owned(),
                 releases
@@ -1158,7 +1159,7 @@ enabled = true
                     .to_string_lossy()
                     .into_owned(),
                 releases
-                    .join("0.177.0-alpha.2/bin")
+                    .join("0.177.0-alpha.2").join("bin")
                     .to_string_lossy()
                     .into_owned(),
                 releases

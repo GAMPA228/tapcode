@@ -6478,7 +6478,8 @@ mod reviewer_tests {
         let mut with_plain_tail = base_content.clone();
         with_plain_tail.push_str(r#"{"timestamp":"2026-12-06T04:18:00Z","type":"response_item","payload":{"output":"普通输出写一半"#);
         fs::write(&path, &with_plain_tail).unwrap();
-        File::open(&path)
+        // FarDock: Windows requires a writable handle to set the test timestamp.
+        File::options().write(true).open(&path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
             .unwrap();
