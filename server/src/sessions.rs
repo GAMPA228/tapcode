@@ -3508,7 +3508,7 @@ impl Manager {
         }
         let id = reserved_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         anyhow::ensure!(self.store.session(&id).is_err(), "会话编号已使用");
-        if phase == LaunchPhase::ReconnectCheck {
+        if phase == LaunchPhase::ReconnectCheck && request.agent != "codex" {
             return Ok(LaunchOutcome::Checked);
         }
         // 掛上 Tap-Code 的 hook（只對這個會話，不改 CLI 的設定檔；怎麼掛照 harness/ 的 `Cli::attach_hooks`：
@@ -3626,6 +3626,20 @@ impl Manager {
                 active_account_id.as_deref(),
                 account_generation,
             ));
+        }
+        // FarDock: only adapt the per-process launch, never persist routed args in
+        // SessionInfo/preset. A reconnect must see the latest mobile selection.
+        if request.agent == "codex" {
+            crate::harness::codex::providers::resume::apply(
+                &self.native.codex_dir,
+                &cwd,
+                &mut launch_args,
+                &mut env,
+            )?;
+            // Reject conflicting credentials before the old process is stopped.
+            if phase == LaunchPhase::ReconnectCheck {
+                return Ok(LaunchOutcome::Checked);
+            }
         }
         let trust_launch_binding = agent_session_id.as_ref().is_some_and(|id| {
             kind.cli()

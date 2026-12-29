@@ -1,4 +1,7 @@
 //! 供應商表單只修改它管理的鍵；其餘 TOML 表格、註解與驗證設定交給 toml_edit 原樣保留。
+// FarDock: 續聊的單次供應者映射，與修改全域設定分開。
+pub(crate) mod resume;
+
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
