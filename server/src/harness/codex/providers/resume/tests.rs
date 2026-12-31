@@ -6,7 +6,6 @@ const CONFIG: &str = r#"
 model_provider = "next"
 [model_providers.legacy]
 base_url = "http://old.invalid/v1"
-model_catalog_url = "http://old.invalid/v1/models"
 experimental_bearer_token = "old-test-secret"
 [model_providers.next]
 base_url = "https://next.invalid/v1"
@@ -32,6 +31,49 @@ fn fixture(doc: &str) -> tempfile::TempDir {
 
 fn resume() -> Vec<String> {
     vec!["--no-daemon".into(), "resume".into(), ID.into()]
+}
+
+#[test]
+fn catalog_is_opt_in_and_disabled_discovery_keeps_the_bundled_menu() {
+    for (settings, expected) in [
+        ("", false),
+        ("# model_catalog_url='https://next.invalid/v1/models'\n[features]\napi_key_model_discovery=false", false),
+        ("model_catalog_url='https://next.invalid/v1/models'\n[features]\napi_key_model_discovery=false", false),
+        ("[features]\napi_key_model_discovery=true", false),
+        ("model_catalog_url='https://next.invalid/v1/models'\n[features]\napi_key_model_discovery=true", true),
+    ] {
+        let doc = format!("{CONFIG}{settings}\n");
+        let tmp = fixture(&doc);
+        let mut args = resume();
+        let mut env = vec![];
+        apply(tmp.path(), tmp.path(), &mut args, &mut env).unwrap();
+        let overrides: Table = args[1].parse().unwrap();
+        let provider = &overrides["model_providers"]["legacy"];
+        assert_eq!(provider.get("model_catalog_url").is_some(), expected);
+        assert_eq!(provider["name"].as_str(), Some("next"));
+        assert_eq!(rollout::resume_id(&args).as_deref(), Some(ID));
+        assert_eq!(fs::read_to_string(tmp.path().join("config.toml")).unwrap(), doc);
+    }
+}
+
+#[test]
+fn stale_catalog_is_overridden_or_rejected_before_credentials_are_attached() {
+    let old = CONFIG.replace(
+        "[model_providers.legacy]",
+        "[model_providers.legacy]\nmodel_catalog_url='http://old.invalid/v1/models'",
+    );
+    let mut args = resume();
+    let mut env = vec![];
+    let tmp = fixture(&old);
+    let error = apply(tmp.path(), tmp.path(), &mut args, &mut env).unwrap_err();
+    assert!(error.to_string().contains("model_catalog_url"));
+    assert_eq!(args, resume());
+    assert!(env.is_empty());
+
+    let tmp = fixture(&format!("{old}model_catalog_url='https://next.invalid/v1/models'\n[features]\napi_key_model_discovery=false"));
+    apply(tmp.path(), tmp.path(), &mut args, &mut env).unwrap();
+    assert!(args[1].contains("https://next.invalid/v1/models"));
+    assert!(!args[1].contains("old.invalid"));
 }
 
 #[test]

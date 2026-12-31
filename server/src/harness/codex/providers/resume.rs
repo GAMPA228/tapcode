@@ -195,14 +195,28 @@ pub(crate) fn apply(
     );
     // Some mobile edits put the API root in both fields. Normalize that case
     // without ever forwarding the selected key to a different catalog host.
-    let catalog = format!("{base}/models");
+    let catalog = field(source, "model_catalog_url");
+    if let Some(value) = catalog {
+        let value = value.trim_end_matches('/');
+        ensure!(
+            value == base || value == format!("{base}/models"),
+            "所选供应者另有模型目录地址，未切换供应者"
+        );
+    }
+    // Codex merges the override into the pinned provider. Omitting this key
+    // cannot erase an old endpoint, and an empty string is still a custom URL.
+    let inherited_catalog = providers
+        .get(old)
+        .is_some_and(|provider| provider.get("model_catalog_url").is_some());
     ensure!(
-        field(source, "model_catalog_url").is_none_or(|s| {
-            let value = s.trim_end_matches('/');
-            value == catalog || value == base
-        }),
-        "所选供应者另有模型目录地址，未切换供应者"
+        !inherited_catalog || catalog.is_some(),
+        "原供应者仍配置了 model_catalog_url，续聊会继承旧地址。请先移除原供应者的该字段，或为所选供应者明确配置同源模型目录"
     );
+    let discovery_disabled = doc
+        .get("features")
+        .and_then(|features| features.get("api_key_model_discovery"))
+        .and_then(Value::as_bool)
+        == Some(false);
     let bearer = field(source, "experimental_bearer_token");
     let var = field(source, "env_key");
     ensure!(
@@ -224,7 +238,11 @@ pub(crate) fn apply(
     let mut table = InlineTable::new();
     table.insert("name", target.into());
     table.insert("base_url", base.into());
-    table.insert("model_catalog_url", catalog.into());
+    // Even with discovery disabled, the presence of a custom URL suppresses
+    // Codex's bundled model list. Only override a stale URL when necessary.
+    if catalog.is_some() && (!discovery_disabled || inherited_catalog) {
+        table.insert("model_catalog_url", format!("{base}/models").into());
+    }
     table.insert("wire_api", "responses".into());
     table.insert("requires_openai_auth", false.into());
     table.insert(
